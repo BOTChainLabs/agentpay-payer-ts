@@ -5,6 +5,12 @@ import type { PaymentPayload, PaymentRequired, PaymentRequirements, SettleRespon
 
 import { AgentPayPayerError, PreflightBlockedError } from "./errors.js";
 import { HTTPPreflightClient } from "./preflight.js";
+import {
+  createQuotedPermit2PaymentPayload,
+  extractQuoteBinding,
+  QuoteIDHeader,
+  type QuoteBinding,
+} from "./quote.js";
 import type {
   BotChainProfile,
   EvmPayerSigner,
@@ -15,6 +21,7 @@ import type {
 } from "./types.js";
 
 const supportedCacheTTLMilliseconds = 60_000;
+const quoteExpiredCode = "QUOTE_EXPIRED";
 
 // Browser fetch is a Window-bound Web API. Storing window.fetch directly and later invoking it
 // as a plain function loses its receiver, producing "Illegal invocation" before the 402 request
@@ -91,6 +98,7 @@ export class ThinPayerAdapter {
     if (this.preflightClient === undefined) {
       throw new AgentPayPayerError("PREFLIGHT_NOT_CONFIGURED", "preflight is not configured for this payer adapter");
     }
+    // TODO(dev-B, wait-X402-05): pass quote context into Preflight when A freezes fields
     const result = await this.preflightClient.check({ paymentRequired, payerAddress: this.signer.address, accountType: "EOA", signal });
     this.assertPreflightResult(result);
     return result;
@@ -110,6 +118,7 @@ export class ThinPayerAdapter {
 
     const required = this.decodePaymentRequired(firstResponse);
     const requirement = this.selectRequirement(required, original.url);
+    const quote = extractQuoteBinding(requirement);
     await this.ensureFacilitatorSupports(requirement);
 
     if (options.preflight ?? this.preflightClient !== undefined) {
@@ -119,11 +128,30 @@ export class ThinPayerAdapter {
       }
     }
 
-    await this.authorizePayment(requirement, original.url);
-    const payload = await this.httpClient.createPaymentPayload(required);
-    this.assertPayload(payload, requirement);
+    await this.authorizePayment(requirement, original.url, required, quote);
+    const payload = await this.createPaymentPayload(required, requirement, quote);
+    this.assertPayload(payload, requirement, quote);
     const paymentHeaders = this.httpClient.encodePaymentSignatureHeader(payload);
-    return this.sendSignedRequest(original, payload, paymentHeaders);
+    return this.sendSignedRequest(original, payload, paymentHeaders, quote?.quoteId);
+  }
+
+  private async createPaymentPayload(
+    required: PaymentRequired,
+    requirement: PaymentRequirements,
+    quote: QuoteBinding | undefined,
+  ): Promise<PaymentPayload> {
+    if (quote === undefined) {
+      // Fixed-price path keeps the stock official client (random Permit2 nonce).
+      return this.httpClient.createPaymentPayload(required);
+    }
+    // Dynamic quotes must inject the challenge's derived nonce; stock createPaymentPayload cannot.
+    return createQuotedPermit2PaymentPayload({
+      signer: this.signer,
+      paymentRequired: required,
+      requirement,
+      permit2Nonce: quote.permit2Nonce,
+      permit2ProxyAddress: this.profile.permit2ProxyAddress,
+    });
   }
 
   private decodePaymentRequired(response: Response): PaymentRequired {
@@ -151,12 +179,26 @@ export class ThinPayerAdapter {
       isAddress(requirement.payTo) && requirement.extra.assetTransferMethod === "permit2" && requirement.extra.paymentFlow === "upfront";
   }
 
-  private async authorizePayment(requirement: PaymentRequirements, requestURL: string): Promise<void> {
-    if (this.policy.maxAmountAtomic !== undefined && BigInt(requirement.amount) > this.policy.maxAmountAtomic) {
+  private async authorizePayment(
+    requirement: PaymentRequirements,
+    requestURL: string,
+    required: PaymentRequired,
+    quote: QuoteBinding | undefined,
+  ): Promise<void> {
+    const amountAtomic = BigInt(requirement.amount);
+    if (this.policy.maxAmountAtomic !== undefined && amountAtomic > this.policy.maxAmountAtomic) {
       throw new AgentPayPayerError("PAYMENT_NOT_AUTHORIZED", "payment amount exceeds the configured payer limit");
     }
     if (this.policy.authorizePayment !== undefined) {
-      const approved = await this.policy.authorizePayment({ requestURL: new URL(requestURL), payer: this.signer.address, requirement });
+      const resourceURL = new URL(required.resource?.url ?? requestURL);
+      const approved = await this.policy.authorizePayment({
+        requestURL: new URL(requestURL),
+        payer: this.signer.address,
+        requirement,
+        amountAtomic,
+        resourceURL,
+        ...(quote === undefined ? {} : { quoteId: quote.quoteId }),
+      });
       if (!approved) {
         throw new AgentPayPayerError("PAYMENT_NOT_AUTHORIZED", "payment was rejected by the payer policy");
       }
@@ -185,7 +227,7 @@ export class ThinPayerAdapter {
     }
   }
 
-  private assertPayload(payload: PaymentPayload, requirement: PaymentRequirements): void {
+  private assertPayload(payload: PaymentPayload, requirement: PaymentRequirements, quote: QuoteBinding | undefined): void {
     // The core wire type intentionally keeps payload as a generic object. The official EVM guard
     // narrows it below; the cast is the protocol boundary, not a hand-written payload parser.
     const evmPayload = payload.payload as Parameters<typeof isPermit2Payload>[0];
@@ -197,24 +239,55 @@ export class ThinPayerAdapter {
         !sameAddress(authorization.spender, this.profile.permit2ProxyAddress) || !sameAddress(authorization.witness.to, requirement.payTo)) {
       throw new AgentPayPayerError("PAYMENT_PAYLOAD_INVALID", "Permit2 authorization does not match the selected payment requirement");
     }
+    if (quote !== undefined) {
+      if (authorization.nonce !== quote.permit2Nonce) {
+        throw new AgentPayPayerError("PAYMENT_PAYLOAD_INVALID", "Permit2 nonce does not match the quoted permit2Nonce");
+      }
+      const acceptedQuoteId = extraString(payload.accepted.extra, "quoteId");
+      if (acceptedQuoteId !== quote.quoteId) {
+        throw new AgentPayPayerError("PAYMENT_PAYLOAD_INVALID", "signed payload is missing the challenge quoteId");
+      }
+    }
   }
 
-  private async sendSignedRequest(original: Request, payload: PaymentPayload, paymentHeaders: Record<string, string>): Promise<PaymentFetchResult> {
+  private async sendSignedRequest(
+    original: Request,
+    payload: PaymentPayload,
+    paymentHeaders: Record<string, string>,
+    quoteId?: string,
+  ): Promise<PaymentFetchResult> {
     const send = async (): Promise<PaymentFetchResult> => {
       let response: Response;
       try {
-        response = await this.fetchImplementation(withHeaders(original, paymentHeaders));
+        response = await this.fetchImplementation(withHeaders(original, paymentHeaders, quoteId));
       } catch (cause) {
-        return { kind: "unknown", attempt: this.makeAttempt(original, payload, paymentHeaders), cause };
+        return { kind: "unknown", attempt: this.makeAttempt(original, payload, paymentHeaders, quoteId), cause };
       }
       if (response.status === 202) {
-        return { kind: "pending", response, attempt: this.makeAttempt(original, payload, paymentHeaders) };
+        return { kind: "pending", response, attempt: this.makeAttempt(original, payload, paymentHeaders, quoteId) };
       }
       if (response.status === 402) {
-        throw new AgentPayPayerError("PAYMENT_RETRY_REJECTED", "provider rejected the signed payment retry; a new signature was not created");
+        await this.throwSignedRetryRejection(response);
+      }
+      // Protocol may use HTTP 410 for unbuilt-order quote expiry; do not treat any PAYMENT-RESPONSE on 410 as settled.
+      if (response.status === 410) {
+        throw new AgentPayPayerError(
+          quoteExpiredCode,
+          "payment quote expired before an order was created; caller may re-authorize with a new fetchWithPayment",
+          { status: response.status, retryable: false },
+        );
       }
       const header = response.headers.get("PAYMENT-RESPONSE");
       if (header === null) {
+        // Explicit expiry in the body (Provider 400 today, or a 5xx that still names QUOTE_EXPIRED)
+        // must win over the vague 5xx→unknown same-signature path.
+        if (await responseIndicatesQuoteExpired(response.clone())) {
+          throw new AgentPayPayerError(
+            quoteExpiredCode,
+            "payment quote expired before an order was created; caller may re-authorize with a new fetchWithPayment",
+            { status: response.status, retryable: false },
+          );
+        }
         const cause = new AgentPayPayerError(
           "PAYMENT_RESPONSE_MISSING",
           `paid provider response is missing PAYMENT-RESPONSE (HTTP ${response.status})`,
@@ -223,23 +296,16 @@ export class ThinPayerAdapter {
         // Provider 5xx can occur after an order has been prepared or broadcast. It is not safe
         // to create a second Permit2 signature, but retrying the original signed request is safe.
         if (response.status >= 500) {
-          return { kind: "unknown", response, attempt: this.makeAttempt(original, payload, paymentHeaders), cause };
+          return { kind: "unknown", response, attempt: this.makeAttempt(original, payload, paymentHeaders, quoteId), cause };
         }
-        const reason = await providerRejectionCode(response.clone());
-        throw new AgentPayPayerError(
-          "PAYMENT_RETRY_REJECTED",
-          reason === undefined
-            ? `provider rejected the signed payment retry (HTTP ${response.status})`
-            : `provider rejected the signed payment retry: ${reason} (HTTP ${response.status})`,
-          { status: response.status, retryable: false, cause },
-        );
+        await this.throwSignedRetryRejection(response, cause);
       }
       try {
         const result = await this.httpClient.processPaymentResult(payload, name => response.headers.get(name), response.status);
         if (result.settleResponse === undefined || result.recovered) {
           throw new Error("unexpected x402 settlement result");
         }
-        return { kind: "settled", response, settlement: result.settleResponse };
+        return { kind: "settled", response, settlement: result.settleResponse as SettleResponse };
       } catch (cause) {
         throw new AgentPayPayerError("PAYMENT_RESPONSE_INVALID", "provider returned an invalid PAYMENT-RESPONSE", { cause });
       }
@@ -247,8 +313,39 @@ export class ThinPayerAdapter {
     return send();
   }
 
-  private makeAttempt(original: Request, payload: PaymentPayload, paymentHeaders: Record<string, string>): PaymentAttempt {
-    return { payload, retry: () => this.sendSignedRequest(original, payload, paymentHeaders) };
+  /**
+   * After a signature has been created, another 402 / clear rejection must not silently re-sign.
+   * QUOTE_EXPIRED (unbuilt order) is the only rejection that invites the caller to authorize again.
+   */
+  private async throwSignedRetryRejection(response: Response, cause?: unknown): Promise<never> {
+    const reason = await providerRejectionCode(response.clone());
+    if (reason === quoteExpiredCode || response.status === 410) {
+      throw new AgentPayPayerError(
+        quoteExpiredCode,
+        "payment quote expired before an order was created; caller may re-authorize with a new fetchWithPayment",
+        { status: response.status, retryable: false, cause },
+      );
+    }
+    throw new AgentPayPayerError(
+      "PAYMENT_RETRY_REJECTED",
+      reason === undefined
+        ? `provider rejected the signed payment retry (HTTP ${response.status})`
+        : `provider rejected the signed payment retry: ${reason} (HTTP ${response.status})`,
+      { status: response.status, retryable: false, cause },
+    );
+  }
+
+  private makeAttempt(
+    original: Request,
+    payload: PaymentPayload,
+    paymentHeaders: Record<string, string>,
+    quoteId?: string,
+  ): PaymentAttempt {
+    return {
+      payload,
+      ...(quoteId === undefined ? {} : { quoteId }),
+      retry: () => this.sendSignedRequest(original, payload, paymentHeaders, quoteId),
+    };
   }
 
   private async ensureFacilitatorSupports(requirement: PaymentRequirements): Promise<void> {
@@ -283,10 +380,13 @@ function validateProfile(profile: BotChainProfile): void {
   }
 }
 
-function withHeaders(original: Request, paymentHeaders: Record<string, string>): Request {
+function withHeaders(original: Request, paymentHeaders: Record<string, string>, quoteId?: string): Request {
   const headers = new Headers(original.headers);
   for (const [name, value] of Object.entries(paymentHeaders)) {
     headers.set(name, value);
+  }
+  if (quoteId !== undefined) {
+    headers.set(QuoteIDHeader, quoteId);
   }
   return new Request(original.clone(), { headers });
 }
@@ -299,6 +399,10 @@ function supportsRequirement(value: unknown, requirement: PaymentRequirements): 
     kind.network === requirement.network && isRecord(kind.extra) && kind.extra.assetTransferMethod === "permit2" && kind.extra.paymentFlow === "upfront");
 }
 
+async function responseIndicatesQuoteExpired(response: Response): Promise<boolean> {
+  return (await providerRejectionCode(response)) === quoteExpiredCode;
+}
+
 // A Provider error body is not protocol data. Surface only a short, machine-readable
 // code so browser users can distinguish a terminal validation rejection from an
 // UNKNOWN settlement result without rendering arbitrary server diagnostics.
@@ -306,14 +410,29 @@ async function providerRejectionCode(response: Response): Promise<string | undef
   try {
     const value: unknown = await response.json();
     if (!isRecord(value)) return undefined;
-    for (const key of ["reason", "detail"]) {
+    if (isRecord(value.error) && typeof value.error.code === "string" && isSafeRejectionCode(value.error.code)) {
+      return value.error.code;
+    }
+    for (const key of ["reason", "detail", "code"]) {
       const code = value[key];
-      if (typeof code === "string" && /^[A-Za-z][A-Za-z0-9_]{0,127}$/.test(code)) return code;
+      if (typeof code === "string" && isSafeRejectionCode(code)) return code;
     }
   } catch {
     // A non-JSON rejection remains a terminal provider rejection; its HTTP status is enough.
   }
   return undefined;
+}
+
+function isSafeRejectionCode(value: string): boolean {
+  return /^[A-Za-z][A-Za-z0-9_]{0,127}$/.test(value);
+}
+
+function extraString(extra: PaymentRequirements["extra"] | undefined, key: string): string | undefined {
+  if (extra === undefined || extra === null || typeof extra !== "object") {
+    return undefined;
+  }
+  const value = (extra as Record<string, unknown>)[key];
+  return typeof value === "string" ? value : undefined;
 }
 
 function sameResource(resourceURL: string, requestURL: string): boolean {

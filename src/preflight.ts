@@ -23,6 +23,8 @@ export class HTTPPreflightClient implements PreflightClient {
     readonly accountType: "EOA";
     readonly signal?: AbortSignal;
   }): Promise<PreflightResult> {
+    // TODO(dev-B, wait-X402-05): pass quote context into Preflight when A freezes fields
+    // (quote_id / expires_at / binding checks). Until then Preflight only sees PaymentRequired.
     const response = await this.fetchImplementation(this.endpoint, {
       method: "POST",
       headers: { Accept: "application/json", "Content-Type": "application/json" },
