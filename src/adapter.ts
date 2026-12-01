@@ -98,7 +98,7 @@ export class ThinPayerAdapter {
     if (this.preflightClient === undefined) {
       throw new AgentPayPayerError("PREFLIGHT_NOT_CONFIGURED", "preflight is not configured for this payer adapter");
     }
-    // TODO(dev-B, wait-X402-05): pass quote context into Preflight when A freezes fields
+    // X402-05: quote binding is embedded in paymentRequired; Preflight reads extra.quoteId server-side.
     const result = await this.preflightClient.check({ paymentRequired, payerAddress: this.signer.address, accountType: "EOA", signal });
     this.assertPreflightResult(result);
     return result;

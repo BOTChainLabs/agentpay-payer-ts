@@ -23,8 +23,8 @@ export class HTTPPreflightClient implements PreflightClient {
     readonly accountType: "EOA";
     readonly signal?: AbortSignal;
   }): Promise<PreflightResult> {
-    // TODO(dev-B, wait-X402-05): pass quote context into Preflight when A freezes fields
-    // (quote_id / expires_at / binding checks). Until then Preflight only sees PaymentRequired.
+    // X402-05: quote context (quoteId / permit2Nonce) lives inside payment_required.accepts[].extra.
+    // AgentPay Preflight loads the authoritative quote from that challenge; no extra request fields.
     const response = await this.fetchImplementation(this.endpoint, {
       method: "POST",
       headers: { Accept: "application/json", "Content-Type": "application/json" },
