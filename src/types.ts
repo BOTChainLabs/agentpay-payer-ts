@@ -31,6 +31,19 @@ export interface PaymentAuthorizationContext {
   readonly requestURL: URL;
   readonly payer: HexAddress;
   readonly requirement: PaymentRequirements;
+  /**
+   * Atomic token amount from the selected PaymentRequirements (smallest units).
+   * Optional on the public type so existing wrappers/tests that construct this
+   * object stay compatible; ThinPayerAdapter always populates it.
+   */
+  readonly amountAtomic?: bigint;
+  /**
+   * Resource URL from the 402 challenge (already validated against the request URL).
+   * Optional for the same public-type compatibility reason as amountAtomic.
+   */
+  readonly resourceURL?: URL;
+  /** Present for per-request quotes (X402-01 `extra.quoteId`). */
+  readonly quoteId?: string;
 }
 
 /**
@@ -79,7 +92,9 @@ export interface PreflightClient {
 export interface PaymentAttempt {
   /** The original signed x402 payload. Treat this as sensitive transient state. */
   readonly payload: PaymentPayload;
-  /** Re-sends the identical request and signature. It never creates another Permit2 signature. */
+  /** Locked quote reference for dynamic payments; omitted for fixed-price attempts. */
+  readonly quoteId?: string;
+  /** Re-sends the identical request, quote header, and signature. It never creates another Permit2 signature. */
   retry(): Promise<PaymentFetchResult>;
 }
 

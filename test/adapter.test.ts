@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { AgentPayPayerError, HTTPPreflightClient, ThinPayerAdapter, type EvmPayerSigner, type PreflightClient } from "../src/index.js";
+import {
+  AgentPayPayerError,
+  HTTPPreflightClient,
+  QuoteIDHeader,
+  ThinPayerAdapter,
+  type EvmPayerSigner,
+  type PaymentAuthorizationContext,
+  type PreflightClient,
+} from "../src/index.js";
 
 const network = "eip155:968" as const;
 const asset = "0x75edC9335175Fc0552D51D48439F229c10420fe3" as const;
@@ -9,8 +17,23 @@ const receiver = "0x71d066Eb5C9402BB8bA8ED406D5D51edd320F862" as const;
 const proxy = "0x402085c248EeA27D92E8b30b2C58ed07f9E20001" as const;
 const payer = "0x1111111111111111111111111111111111111111" as const;
 const providerURL = "https://provider.example/weather";
+const quoteId = "qt_x40207_test";
+const quoteNonce = "10568826815428186288798852844195595740758965268328158855399367220369343004355";
 
-function paymentRequiredHeader(): string {
+function paymentRequiredHeader(overrides?: {
+  readonly amount?: string;
+  readonly quoteId?: unknown;
+  readonly permit2Nonce?: unknown;
+  readonly includeQuoteId?: boolean;
+  readonly includePermit2Nonce?: boolean;
+}): string {
+  const extra: Record<string, unknown> = { assetTransferMethod: "permit2", paymentFlow: "upfront" };
+  if (overrides?.includeQuoteId === true || overrides?.quoteId !== undefined) {
+    extra.quoteId = overrides?.quoteId;
+  }
+  if (overrides?.includePermit2Nonce === true || overrides?.permit2Nonce !== undefined) {
+    extra.permit2Nonce = overrides?.permit2Nonce;
+  }
   return Buffer.from(JSON.stringify({
     x402Version: 2,
     resource: { url: providerURL },
@@ -18,12 +41,16 @@ function paymentRequiredHeader(): string {
       scheme: "exact",
       network,
       asset,
-      amount: "100000",
+      amount: overrides?.amount ?? "100000",
       payTo: receiver,
       maxTimeoutSeconds: 300,
-      extra: { assetTransferMethod: "permit2", paymentFlow: "upfront" },
+      extra,
     }],
   })).toString("base64");
+}
+
+function dynamicPaymentRequiredHeader(amount = "100000"): string {
+  return paymentRequiredHeader({ amount, quoteId, permit2Nonce: quoteNonce });
 }
 
 function supportedResponse(): Response {
@@ -330,4 +357,264 @@ test("HTTP preflight returns audited recovery actions without executing them", a
   assert.equal(result.retryable, true);
   assert.equal(result.recovery_actions[0].type, "APPROVE_PERMIT2");
   assert.match(requestBody, /payer_address/);
+});
+
+test("dynamic quote injects permit2Nonce, returns quoteId header, and settles once", async () => {
+  const { signer: payerSigner, signed } = signer();
+  const signedRequests: Request[] = [];
+  const fetchImplementation: typeof fetch = async (input, init) => {
+    const request = new Request(input, init);
+    if (request.url === "https://facilitator.example/supported") return supportedResponse();
+    if (request.headers.get("PAYMENT-SIGNATURE") === null) {
+      return new Response(null, { status: 402, headers: { "PAYMENT-REQUIRED": dynamicPaymentRequiredHeader() } });
+    }
+    signedRequests.push(request);
+    return new Response(null, { status: 200, headers: { "PAYMENT-RESPONSE": paymentResponseHeader() } });
+  };
+
+  const result = await adapter(fetchImplementation, payerSigner).fetchWithPayment(providerURL, { method: "POST", body: "{}" });
+
+  assert.equal(result.kind, "settled");
+  assert.equal(signed.length, 1);
+  const typed = signed[0] as { message: { nonce: bigint } };
+  assert.equal(typed.message.nonce, BigInt(quoteNonce));
+  assert.equal(signedRequests[0].headers.get(QuoteIDHeader), quoteId);
+  const paymentSignature = signedRequests[0].headers.get("PAYMENT-SIGNATURE");
+  assert.ok(paymentSignature);
+  const payload = JSON.parse(Buffer.from(paymentSignature, "base64").toString("utf8")) as {
+    accepted: { extra: Record<string, string> };
+    payload: { permit2Authorization: { nonce: string } };
+  };
+  assert.equal(payload.accepted.extra.quoteId, quoteId);
+  assert.equal(payload.accepted.extra.permit2Nonce, quoteNonce);
+  assert.equal(payload.payload.permit2Authorization.nonce, quoteNonce);
+});
+
+test("authorizePayment sees amount, resource, and quote metadata for dynamic quotes", async () => {
+  const { signer: payerSigner } = signer();
+  let seen: PaymentAuthorizationContext | undefined;
+  const fetchImplementation: typeof fetch = async input => {
+    const request = new Request(input);
+    if (request.url === "https://facilitator.example/supported") return supportedResponse();
+    if (request.headers.get("PAYMENT-SIGNATURE") === null) {
+      return new Response(null, { status: 402, headers: { "PAYMENT-REQUIRED": dynamicPaymentRequiredHeader("90000") } });
+    }
+    return new Response(null, { status: 200, headers: { "PAYMENT-RESPONSE": paymentResponseHeader() } });
+  };
+  const payerAdapter = new ThinPayerAdapter({
+    profile: { chainId: 968, network, usdtAddress: asset, permit2ProxyAddress: proxy, facilitatorURL: "https://facilitator.example" },
+    signer: payerSigner,
+    fetch: fetchImplementation,
+    policy: {
+      maxAmountAtomic: 100000n,
+      authorizePayment: context => {
+        seen = context;
+        return true;
+      },
+    },
+  });
+
+  await payerAdapter.fetchWithPayment(providerURL);
+  assert.ok(seen);
+  assert.equal(seen.amountAtomic, 90000n);
+  assert.equal(seen.resourceURL?.href, providerURL);
+  assert.equal(seen.quoteId, quoteId);
+  assert.equal(seen.requirement.amount, "90000");
+});
+
+test("dynamic amount above maxAmountAtomic never signs", async () => {
+  const { signer: payerSigner, signed } = signer();
+  const fetchImplementation: typeof fetch = async input => {
+    const request = new Request(input);
+    if (request.url === "https://facilitator.example/supported") return supportedResponse();
+    return new Response(null, { status: 402, headers: { "PAYMENT-REQUIRED": dynamicPaymentRequiredHeader("100001") } });
+  };
+
+  await assert.rejects(
+    () => adapter(fetchImplementation, payerSigner).fetchWithPayment(providerURL),
+    { name: "AgentPayPayerError", code: "PAYMENT_NOT_AUTHORIZED" },
+  );
+  assert.equal(signed.length, 0);
+});
+
+test("dynamic pending/unknown retries reuse the same signature and quote header", async () => {
+  const { signer: payerSigner, signed } = signer();
+  const quoteHeaders: Array<string | null> = [];
+  const paymentHeaders: string[] = [];
+  let signedCount = 0;
+  const fetchImplementation: typeof fetch = async input => {
+    const request = new Request(input);
+    if (request.url === "https://facilitator.example/supported") return supportedResponse();
+    const signature = request.headers.get("PAYMENT-SIGNATURE");
+    if (signature === null) {
+      return new Response(null, { status: 402, headers: { "PAYMENT-REQUIRED": dynamicPaymentRequiredHeader() } });
+    }
+    paymentHeaders.push(signature);
+    quoteHeaders.push(request.headers.get(QuoteIDHeader));
+    signedCount += 1;
+    if (signedCount === 1) return new Response(null, { status: 202 });
+    if (signedCount === 2) throw new TypeError("connection reset");
+    return new Response(null, { status: 200, headers: { "PAYMENT-RESPONSE": paymentResponseHeader() } });
+  };
+
+  const first = await adapter(fetchImplementation, payerSigner).fetchWithPayment(providerURL);
+  assert.equal(first.kind, "pending");
+  if (first.kind !== "pending") throw new Error("expected pending");
+  assert.equal(first.attempt.quoteId, quoteId);
+
+  const second = await first.attempt.retry();
+  assert.equal(second.kind, "unknown");
+  if (second.kind !== "unknown") throw new Error("expected unknown");
+  const settled = await second.attempt.retry();
+
+  assert.equal(settled.kind, "settled");
+  assert.equal(signed.length, 1);
+  assert.deepEqual(paymentHeaders, [paymentHeaders[0], paymentHeaders[0], paymentHeaders[0]]);
+  assert.deepEqual(quoteHeaders, [quoteId, quoteId, quoteId]);
+});
+
+test("explicit QUOTE_EXPIRED after signing allows the caller to re-authorize", async () => {
+  const { signer: payerSigner, signed } = signer();
+  const fetchImplementation: typeof fetch = async input => {
+    const request = new Request(input);
+    if (request.url === "https://facilitator.example/supported") return supportedResponse();
+    if (request.headers.get("PAYMENT-SIGNATURE") === null) {
+      return new Response(null, { status: 402, headers: { "PAYMENT-REQUIRED": dynamicPaymentRequiredHeader() } });
+    }
+    return Response.json({ error: { code: "QUOTE_EXPIRED", message: "payment quote has expired", retryable: false } }, { status: 400 });
+  };
+
+  await assert.rejects(
+    () => adapter(fetchImplementation, payerSigner).fetchWithPayment(providerURL),
+    (error: unknown) => error instanceof AgentPayPayerError && error.code === "QUOTE_EXPIRED" && error.status === 400,
+  );
+  assert.equal(signed.length, 1);
+});
+
+test("a generic signed 402 still rejects automatic re-signing", async () => {
+  const { signer: payerSigner, signed } = signer();
+  const fetchImplementation: typeof fetch = async input => {
+    const request = new Request(input);
+    if (request.url === "https://facilitator.example/supported") return supportedResponse();
+    if (request.headers.get("PAYMENT-SIGNATURE") === null) {
+      return new Response(null, { status: 402, headers: { "PAYMENT-REQUIRED": dynamicPaymentRequiredHeader() } });
+    }
+    return new Response(null, { status: 402, headers: { "PAYMENT-REQUIRED": dynamicPaymentRequiredHeader() } });
+  };
+
+  await assert.rejects(
+    () => adapter(fetchImplementation, payerSigner).fetchWithPayment(providerURL),
+    { name: "AgentPayPayerError", code: "PAYMENT_RETRY_REJECTED" },
+  );
+  assert.equal(signed.length, 1);
+});
+
+test("incomplete dynamic quote challenge is rejected before signing", async () => {
+  const { signer: payerSigner, signed } = signer();
+  const fetchImplementation: typeof fetch = async input => {
+    const request = new Request(input);
+    if (request.url === "https://facilitator.example/supported") return supportedResponse();
+    return new Response(null, {
+      status: 402,
+      headers: { "PAYMENT-REQUIRED": paymentRequiredHeader({ quoteId, /* missing permit2Nonce */ }) },
+    });
+  };
+
+  await assert.rejects(
+    () => adapter(fetchImplementation, payerSigner).fetchWithPayment(providerURL),
+    { name: "AgentPayPayerError", code: "PAYMENT_REQUIRED_INVALID" },
+  );
+  assert.equal(signed.length, 0);
+});
+
+test("wrong-typed quote binding fields are rejected instead of fixed-price signing", async () => {
+  const { signer: payerSigner, signed } = signer();
+  const fetchImplementation: typeof fetch = async input => {
+    const request = new Request(input);
+    if (request.url === "https://facilitator.example/supported") return supportedResponse();
+    return new Response(null, {
+      status: 402,
+      headers: {
+        "PAYMENT-REQUIRED": paymentRequiredHeader({
+          includeQuoteId: true,
+          includePermit2Nonce: true,
+          quoteId: null,
+          permit2Nonce: 123,
+        }),
+      },
+    });
+  };
+
+  await assert.rejects(
+    () => adapter(fetchImplementation, payerSigner).fetchWithPayment(providerURL),
+    { name: "AgentPayPayerError", code: "PAYMENT_REQUIRED_INVALID" },
+  );
+  assert.equal(signed.length, 0);
+});
+
+test("permit2Nonce equal to 2^256 is rejected before the signer runs", async () => {
+  const { signer: payerSigner, signed } = signer();
+  const overflowNonce = (1n << 256n).toString();
+  assert.equal(overflowNonce.length, 78);
+  const fetchImplementation: typeof fetch = async input => {
+    const request = new Request(input);
+    if (request.url === "https://facilitator.example/supported") return supportedResponse();
+    return new Response(null, {
+      status: 402,
+      headers: {
+        "PAYMENT-REQUIRED": paymentRequiredHeader({
+          quoteId,
+          permit2Nonce: overflowNonce,
+        }),
+      },
+    });
+  };
+
+  await assert.rejects(
+    () => adapter(fetchImplementation, payerSigner).fetchWithPayment(providerURL),
+    { name: "AgentPayPayerError", code: "PAYMENT_REQUIRED_INVALID" },
+  );
+  assert.equal(signed.length, 0);
+});
+
+test("HTTP 410 with PAYMENT-RESPONSE still surfaces QUOTE_EXPIRED", async () => {
+  const { signer: payerSigner, signed } = signer();
+  const fetchImplementation: typeof fetch = async input => {
+    const request = new Request(input);
+    if (request.url === "https://facilitator.example/supported") return supportedResponse();
+    if (request.headers.get("PAYMENT-SIGNATURE") === null) {
+      return new Response(null, { status: 402, headers: { "PAYMENT-REQUIRED": dynamicPaymentRequiredHeader() } });
+    }
+    return new Response(null, {
+      status: 410,
+      headers: { "PAYMENT-RESPONSE": paymentResponseHeader() },
+    });
+  };
+
+  await assert.rejects(
+    () => adapter(fetchImplementation, payerSigner).fetchWithPayment(providerURL),
+    (error: unknown) => error instanceof AgentPayPayerError && error.code === "QUOTE_EXPIRED" && error.status === 410,
+  );
+  assert.equal(signed.length, 1);
+});
+
+test("5xx with explicit QUOTE_EXPIRED does not become unknown retry", async () => {
+  const { signer: payerSigner, signed } = signer();
+  const fetchImplementation: typeof fetch = async input => {
+    const request = new Request(input);
+    if (request.url === "https://facilitator.example/supported") return supportedResponse();
+    if (request.headers.get("PAYMENT-SIGNATURE") === null) {
+      return new Response(null, { status: 402, headers: { "PAYMENT-REQUIRED": dynamicPaymentRequiredHeader() } });
+    }
+    return Response.json(
+      { error: { code: "QUOTE_EXPIRED", message: "payment quote has expired", retryable: false } },
+      { status: 503 },
+    );
+  };
+
+  await assert.rejects(
+    () => adapter(fetchImplementation, payerSigner).fetchWithPayment(providerURL),
+    (error: unknown) => error instanceof AgentPayPayerError && error.code === "QUOTE_EXPIRED" && error.status === 503,
+  );
+  assert.equal(signed.length, 1);
 });

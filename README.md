@@ -6,6 +6,26 @@ The package is intentionally a payer-side adapter only. It signs an EOA Permit2 
 retries the original resource request once. Payment orders, Facilitator settlement, confirmation,
 UNKNOWN recovery, and fulfillment remain the Provider SDK and AgentPay service's responsibility.
 
+## Installation
+
+Requires Node.js `>=20`.
+
+```bash
+npm install @botchainlabs/agentpay-payer@0.1.0-rc.3
+```
+
+To pin the version in your own `package.json`:
+
+```json
+{
+  "dependencies": {
+    "@botchainlabs/agentpay-payer": "0.1.0-rc.3"
+  }
+}
+```
+
+## Usage
+
 ```ts
 import { ThinPayerAdapter } from "@botchainlabs/agentpay-payer";
 
