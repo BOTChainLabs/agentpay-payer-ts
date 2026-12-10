@@ -11,7 +11,7 @@ UNKNOWN recovery, and fulfillment remain the Provider SDK and AgentPay service's
 Requires Node.js `>=20`.
 
 ```bash
-npm install @botchainlabs/agentpay-payer@0.1.0-rc.3
+npm install @botchainlabs/agentpay-payer@0.1.1
 ```
 
 To pin the version in your own `package.json`:
@@ -19,7 +19,7 @@ To pin the version in your own `package.json`:
 ```json
 {
   "dependencies": {
-    "@botchainlabs/agentpay-payer": "0.1.0-rc.3"
+    "@botchainlabs/agentpay-payer": "0.1.1"
   }
 }
 ```
