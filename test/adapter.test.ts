@@ -9,6 +9,7 @@ import {
   type EvmPayerSigner,
   type PaymentAuthorizationContext,
   type PreflightClient,
+  type SignedPaymentAttempt,
 } from "../src/index.js";
 
 const network = "eip155:968" as const;
@@ -471,6 +472,117 @@ test("dynamic pending/unknown retries reuse the same signature and quote header"
   assert.equal(signed.length, 1);
   assert.deepEqual(paymentHeaders, [paymentHeaders[0], paymentHeaders[0], paymentHeaders[0]]);
   assert.deepEqual(quoteHeaders, [quoteId, quoteId, quoteId]);
+});
+
+test("pays a saved challenge without probing and restores the same signed request from JSON", async () => {
+  const { signer: payerSigner, signed } = signer();
+  const originalBody = Uint8Array.of(0, 0x80, 0xff, 0x41);
+  const url = providerURL + "?format=binary&unit=c";
+  const original = new Request(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      Accept: "application/json",
+      "Accept-Language": "zh-CN, en;q=0.8",
+    },
+    body: originalBody,
+    credentials: "omit",
+  });
+  const signatures: string[] = [];
+  let serializedAttempt: string | undefined;
+  let preflightCalls = 0;
+  let capabilityCalls = 0;
+  const fetchImplementation: typeof fetch = async input => {
+    const request = new Request(input);
+    if (request.url === "https://facilitator.example/supported") {
+      capabilityCalls++;
+      return supportedResponse();
+    }
+    assert.notEqual(serializedAttempt, undefined);
+    assert.equal(request.url, url);
+    assert.equal(request.method, "POST");
+    assert.equal(request.credentials, "omit");
+    assert.equal(request.redirect, "manual");
+    assert.equal(request.headers.get("Content-Type"), "application/octet-stream");
+    assert.equal(request.headers.get("Accept"), "application/json");
+    assert.equal(request.headers.get("Accept-Language"), "zh-CN, en;q=0.8");
+    assert.deepEqual(new Uint8Array(await request.arrayBuffer()), originalBody);
+    assert.equal(request.headers.get(QuoteIDHeader), quoteId);
+    const signature = request.headers.get("PAYMENT-SIGNATURE");
+    assert.ok(signature, "the Provider's first request carries the payment signature");
+    signatures.push(signature);
+    if (signatures.length === 1) {
+      return new Response(null, { status: 202, headers: { "Retry-After": "3" } });
+    }
+    return new Response(null, { status: 200, headers: { "PAYMENT-RESPONSE": paymentResponseHeader() } });
+  };
+  const preflight: PreflightClient = {
+    async check(input) {
+      preflightCalls++;
+      assert.equal(input.accountType, "EOA");
+      const challenge = JSON.parse(Buffer.from(dynamicPaymentRequiredHeader(), "base64").toString());
+      assert.deepEqual(input.paymentRequired, challenge);
+      return {
+        ready: true,
+        checks: [],
+        recovery_actions: [],
+        checked_at: "2026-12-16T00:00:00Z",
+        expires_at: "2026-12-16T00:01:00Z",
+      };
+    },
+  };
+  const instance = adapter(fetchImplementation, payerSigner, preflight);
+  const first = await instance.fetchWithPaymentRequired(original, dynamicPaymentRequiredHeader(), {
+    async onSigned(attempt) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(signed.length, 1);
+      assert.equal(signatures.length, 0);
+      assert.equal(attempt.quoteId, quoteId);
+      assert.equal(attempt.paymentSignature.length > 0, true);
+      serializedAttempt = JSON.stringify(attempt);
+    },
+  });
+
+  assert.equal(first.kind, "pending");
+  assert.equal(first.response?.headers.get("Retry-After"), "3");
+  assert.equal(signatures.length, 1);
+  assert.equal(original.bodyUsed, false);
+
+  const restored = JSON.parse(serializedAttempt!) as SignedPaymentAttempt;
+  assert.equal(restored.paymentSignature, signatures[0]);
+  const restarted = adapter(fetchImplementation, payerSigner, preflight);
+  await assert.rejects(
+    () => restarted.retry({ ...restored, quoteId: "other_quote" }),
+    { code: "PAYMENT_ATTEMPT_INVALID" },
+  );
+  assert.equal(signatures.length, 1);
+  const settled = await restarted.retry(restored);
+  assert.equal(settled.kind, "settled");
+  assert.deepEqual(signatures, [restored.paymentSignature, restored.paymentSignature]);
+  assert.equal(signed.length, 1);
+  assert.equal(preflightCalls, 1);
+  assert.equal(capabilityCalls, 1);
+});
+
+test("a failure saving an existing challenge's signature prevents any Provider request", async () => {
+  const { signer: payerSigner, signed } = signer();
+  const calls: string[] = [];
+  const instance = adapter(async input => {
+    calls.push(new Request(input).url);
+    return supportedResponse();
+  }, payerSigner);
+  const failure = new Error("storage unavailable");
+  await assert.rejects(
+    () => instance.fetchWithPaymentRequired(new Request(providerURL), dynamicPaymentRequiredHeader(), {
+      onSigned(attempt) {
+        assert.equal(attempt.bodyBase64, null);
+        throw failure;
+      },
+    }),
+    { code: "ON_SIGNED_FAILED", cause: failure },
+  );
+  assert.equal(signed.length, 1);
+  assert.deepEqual(calls, ["https://facilitator.example/supported"]);
 });
 
 test("explicit QUOTE_EXPIRED after signing allows the caller to re-authorize", async () => {

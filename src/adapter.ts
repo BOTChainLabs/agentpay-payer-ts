@@ -1,6 +1,7 @@
 import { x402Client, x402HTTPClient } from "@x402/fetch";
 import { isPermit2Payload, PERMIT2_ADDRESS, x402ExactPermit2ProxyAddress } from "@x402/evm";
 import { registerExactEvmScheme } from "@x402/evm/exact/client";
+import { decodePaymentRequiredHeader, decodePaymentSignatureHeader, encodePaymentSignatureHeader } from "@x402/core/http";
 import type { PaymentPayload, PaymentRequired, PaymentRequirements, SettleResponse } from "@x402/core/types";
 
 import { AgentPayPayerError, PreflightBlockedError } from "./errors.js";
@@ -18,6 +19,7 @@ import type {
   PaymentFetchResult,
   PayerPolicy,
   PreflightClient,
+  SignedPaymentAttempt,
 } from "./types.js";
 
 const supportedCacheTTLMilliseconds = 60_000;
@@ -43,6 +45,8 @@ export interface ThinPayerAdapterOptions {
 export interface PaymentFetchOptions {
   /** Defaults to true when a PreflightClient was configured. */
   readonly preflight?: boolean;
+  /** Waits for the caller to persist the signed attempt. A failure stops submission. */
+  readonly onSigned?: (attempt: SignedPaymentAttempt) => void | Promise<void>;
 }
 
 /**
@@ -116,7 +120,67 @@ export class ThinPayerAdapter {
       return { kind: "unpaid", response: firstResponse };
     }
 
-    const required = this.decodePaymentRequired(firstResponse);
+    return this.payWithChallenge(original, firstResponse.headers.get("PAYMENT-REQUIRED"), options);
+  }
+
+  /** Pays an existing 402 using the original request, with no new unpaid request. */
+  async fetchWithPaymentRequired(
+    original: Request,
+    paymentRequiredHeader: string,
+    options: PaymentFetchOptions = {},
+  ): Promise<PaymentFetchResult> {
+    return this.payWithChallenge(original.clone(), paymentRequiredHeader, options);
+  }
+
+  /** Replays an authenticated, previously persisted attempt without requesting a new signature. */
+  async retry(attempt: SignedPaymentAttempt, signal?: AbortSignal): Promise<PaymentFetchResult> {
+    let original: Request;
+    let payload: PaymentPayload;
+    try {
+      if (attempt.version !== 1 || typeof attempt.paymentSignature !== "string" || attempt.paymentSignature === "" ||
+          typeof attempt.method !== "string" || attempt.method === "" || !isHTTPURL(attempt.url) ||
+          !isRecord(attempt.headers) || Array.isArray(attempt.headers) ||
+          Object.values(attempt.headers).some(value => typeof value !== "string") ||
+          !["include", "omit", "same-origin"].includes(attempt.credentials) ||
+          (attempt.bodyBase64 !== null && typeof attempt.bodyBase64 !== "string")) {
+        throw new Error("invalid saved request");
+      }
+      payload = decodePaymentSignatureHeader(attempt.paymentSignature);
+      const requirement = payload.accepted;
+      const quote = extractQuoteBinding(requirement);
+      if (payload.resource === undefined || !sameResource(payload.resource.url, attempt.url) ||
+          !this.matchesProfile(requirement) || quote?.quoteId !== attempt.quoteId) {
+        throw new Error("saved request does not match the signed payment");
+      }
+      this.assertPayload(payload, requirement, quote);
+      original = new Request(attempt.url, {
+        method: attempt.method,
+        headers: attempt.headers,
+        credentials: attempt.credentials,
+        body: attempt.bodyBase64 === null ? null : Uint8Array.from(atob(attempt.bodyBase64), byte => byte.charCodeAt(0)),
+        signal,
+      });
+    } catch {
+      throw new AgentPayPayerError("PAYMENT_ATTEMPT_INVALID", "saved attempt does not describe a supported signed payment");
+    }
+    return this.sendSignedRequest(original, payload, attempt.paymentSignature, attempt.quoteId);
+  }
+
+  private async payWithChallenge(
+    original: Request,
+    paymentRequiredHeader: string | null,
+    options: PaymentFetchOptions,
+  ): Promise<PaymentFetchResult> {
+    if (original.mode === "no-cors") {
+      throw new AgentPayPayerError("INVALID_CONFIGURATION", "payment requests require a fetch mode that permits payment headers");
+    }
+    let required: PaymentRequired;
+    try {
+      if (!paymentRequiredHeader) throw new Error("missing PAYMENT-REQUIRED");
+      required = decodePaymentRequiredHeader(paymentRequiredHeader);
+    } catch (cause) {
+      throw new AgentPayPayerError("PAYMENT_REQUIRED_INVALID", "402 response has no valid PAYMENT-REQUIRED header", { cause });
+    }
     const requirement = this.selectRequirement(required, original.url);
     const quote = extractQuoteBinding(requirement);
     await this.ensureFacilitatorSupports(requirement);
@@ -131,8 +195,15 @@ export class ThinPayerAdapter {
     await this.authorizePayment(requirement, original.url, required, quote);
     const payload = await this.createPaymentPayload(required, requirement, quote);
     this.assertPayload(payload, requirement, quote);
-    const paymentHeaders = this.httpClient.encodePaymentSignatureHeader(payload);
-    return this.sendSignedRequest(original, payload, paymentHeaders, quote?.quoteId);
+    const paymentSignature = encodePaymentSignatureHeader(payload);
+    if (options.onSigned !== undefined) {
+      try {
+        await options.onSigned(await snapshotSignedPayment(original, paymentSignature, quote?.quoteId));
+      } catch (cause) {
+        throw new AgentPayPayerError("ON_SIGNED_FAILED", "signed attempt could not be saved before submission", { cause });
+      }
+    }
+    return this.sendSignedRequest(original, payload, paymentSignature, quote?.quoteId);
   }
 
   private async createPaymentPayload(
@@ -154,16 +225,10 @@ export class ThinPayerAdapter {
     });
   }
 
-  private decodePaymentRequired(response: Response): PaymentRequired {
-    try {
-      return this.httpClient.getPaymentRequiredResponse(name => response.headers.get(name));
-    } catch (cause) {
-      throw new AgentPayPayerError("PAYMENT_REQUIRED_INVALID", "402 response has no valid PAYMENT-REQUIRED header", { cause });
-    }
-  }
-
   private selectRequirement(required: PaymentRequired, requestURL: string): PaymentRequirements {
-    if (required.x402Version !== 2 || required.resource === undefined || !sameResource(required.resource.url, requestURL)) {
+    if (!isRecord(required) || required.x402Version !== 2 || !Array.isArray(required.accepts) ||
+        !isRecord(required.resource) || typeof required.resource.url !== "string" ||
+        !sameResource(required.resource.url, requestURL)) {
       throw new AgentPayPayerError("PAYMENT_PROFILE_UNSUPPORTED", "402 resource does not bind to the requested URL");
     }
     const matching = required.accepts.filter(requirement => this.matchesProfile(requirement));
@@ -174,9 +239,11 @@ export class ThinPayerAdapter {
   }
 
   private matchesProfile(requirement: PaymentRequirements): boolean {
-    return requirement.scheme === "exact" && requirement.network === this.profile.network &&
-      sameAddress(requirement.asset, this.profile.usdtAddress) && isAtomicAmount(requirement.amount) && BigInt(requirement.amount) > 0n &&
-      isAddress(requirement.payTo) && requirement.extra.assetTransferMethod === "permit2" && requirement.extra.paymentFlow === "upfront";
+    return isRecord(requirement) && requirement.scheme === "exact" && requirement.network === this.profile.network &&
+      isAddress(requirement.asset) && sameAddress(requirement.asset, this.profile.usdtAddress) &&
+      typeof requirement.amount === "string" && isAtomicAmount(requirement.amount) && BigInt(requirement.amount) > 0n &&
+      isAddress(requirement.payTo) && isRecord(requirement.extra) &&
+      requirement.extra.assetTransferMethod === "permit2" && requirement.extra.paymentFlow === "upfront";
   }
 
   private async authorizePayment(
@@ -235,7 +302,8 @@ export class ThinPayerAdapter {
       throw new AgentPayPayerError("PAYMENT_PAYLOAD_INVALID", "official x402 client produced an unexpected payment payload");
     }
     const authorization = evmPayload.permit2Authorization;
-    if (!sameAddress(authorization.permitted.token, requirement.asset) || authorization.permitted.amount !== requirement.amount ||
+    if (!sameAddress(authorization.from, this.signer.address) || !sameAddress(authorization.permitted.token, requirement.asset) ||
+        authorization.permitted.amount !== requirement.amount ||
         !sameAddress(authorization.spender, this.profile.permit2ProxyAddress) || !sameAddress(authorization.witness.to, requirement.payTo)) {
       throw new AgentPayPayerError("PAYMENT_PAYLOAD_INVALID", "Permit2 authorization does not match the selected payment requirement");
     }
@@ -253,18 +321,18 @@ export class ThinPayerAdapter {
   private async sendSignedRequest(
     original: Request,
     payload: PaymentPayload,
-    paymentHeaders: Record<string, string>,
+    paymentSignature: string,
     quoteId?: string,
   ): Promise<PaymentFetchResult> {
     const send = async (): Promise<PaymentFetchResult> => {
       let response: Response;
       try {
-        response = await this.fetchImplementation(withHeaders(original, paymentHeaders, quoteId));
+        response = await this.fetchImplementation(withPaymentHeaders(original, paymentSignature, quoteId));
       } catch (cause) {
-        return { kind: "unknown", attempt: this.makeAttempt(original, payload, paymentHeaders, quoteId), cause };
+        return { kind: "unknown", attempt: this.makeAttempt(original, payload, paymentSignature, quoteId), cause };
       }
       if (response.status === 202) {
-        return { kind: "pending", response, attempt: this.makeAttempt(original, payload, paymentHeaders, quoteId) };
+        return { kind: "pending", response, attempt: this.makeAttempt(original, payload, paymentSignature, quoteId) };
       }
       if (response.status === 402) {
         await this.throwSignedRetryRejection(response);
@@ -296,7 +364,7 @@ export class ThinPayerAdapter {
         // Provider 5xx can occur after an order has been prepared or broadcast. It is not safe
         // to create a second Permit2 signature, but retrying the original signed request is safe.
         if (response.status >= 500) {
-          return { kind: "unknown", response, attempt: this.makeAttempt(original, payload, paymentHeaders, quoteId), cause };
+          return { kind: "unknown", response, attempt: this.makeAttempt(original, payload, paymentSignature, quoteId), cause };
         }
         await this.throwSignedRetryRejection(response, cause);
       }
@@ -338,13 +406,13 @@ export class ThinPayerAdapter {
   private makeAttempt(
     original: Request,
     payload: PaymentPayload,
-    paymentHeaders: Record<string, string>,
+    paymentSignature: string,
     quoteId?: string,
   ): PaymentAttempt {
     return {
       payload,
       ...(quoteId === undefined ? {} : { quoteId }),
-      retry: () => this.sendSignedRequest(original, payload, paymentHeaders, quoteId),
+      retry: () => this.sendSignedRequest(original, payload, paymentSignature, quoteId),
     };
   }
 
@@ -380,15 +448,42 @@ function validateProfile(profile: BotChainProfile): void {
   }
 }
 
-function withHeaders(original: Request, paymentHeaders: Record<string, string>, quoteId?: string): Request {
+function withPaymentHeaders(original: Request, paymentSignature: string, quoteId?: string): Request {
   const headers = new Headers(original.headers);
-  for (const [name, value] of Object.entries(paymentHeaders)) {
-    headers.set(name, value);
-  }
+  headers.set("PAYMENT-SIGNATURE", paymentSignature);
   if (quoteId !== undefined) {
     headers.set(QuoteIDHeader, quoteId);
+  } else {
+    headers.delete(QuoteIDHeader);
   }
-  return new Request(original.clone(), { headers });
+  // A redirected request could carry the signature to a different resource.
+  return new Request(original.clone(), { headers, redirect: "manual" });
+}
+
+async function snapshotSignedPayment(original: Request, paymentSignature: string, quoteId?: string): Promise<SignedPaymentAttempt> {
+  const headers = new Headers(original.headers);
+  headers.delete("PAYMENT-SIGNATURE");
+  headers.delete(QuoteIDHeader);
+  let bodyBase64: string | null = null;
+  if (original.body !== null) {
+    const bytes = new Uint8Array(await original.clone().arrayBuffer());
+    // Converting in chunks keeps large bodies below the JavaScript argument limit.
+    let binary = "";
+    for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+    }
+    bodyBase64 = btoa(binary);
+  }
+  return {
+    version: 1,
+    url: original.url,
+    method: original.method,
+    headers: Object.fromEntries(headers.entries()),
+    credentials: original.credentials,
+    bodyBase64,
+    paymentSignature,
+    ...(quoteId === undefined ? {} : { quoteId }),
+  };
 }
 
 function supportsRequirement(value: unknown, requirement: PaymentRequirements): boolean {
