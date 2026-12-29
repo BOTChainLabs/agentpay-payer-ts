@@ -98,6 +98,20 @@ export interface PaymentAttempt {
   retry(): Promise<PaymentFetchResult>;
 }
 
+/** JSON-serializable replay data. Store it as sensitive payment material. */
+export interface SignedPaymentAttempt {
+  readonly version: 1;
+  readonly url: string;
+  readonly method: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly credentials: RequestCredentials;
+  /** Original request bytes, encoded as base64. Null represents an absent body. */
+  readonly bodyBase64: string | null;
+  /** Exact PAYMENT-SIGNATURE header from the first signed request. */
+  readonly paymentSignature: string;
+  readonly quoteId?: string;
+}
+
 export type PaymentFetchResult =
   | { readonly kind: "unpaid"; readonly response: Response }
   | { readonly kind: "settled"; readonly response: Response; readonly settlement: SettleResponse }

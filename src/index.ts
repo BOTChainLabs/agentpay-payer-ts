@@ -25,4 +25,5 @@ export type {
   PreflightClient,
   PreflightResult,
   RecoveryAction,
+  SignedPaymentAttempt,
 } from "./types.js";
